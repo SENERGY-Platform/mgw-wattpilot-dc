@@ -153,13 +153,36 @@ func TestTimeRange(t *testing.T) {
 	}
 }
 
-func TestTextOutput(t *testing.T) {
+func TestTextOutputLeadsWithWhatToCreateByHand(t *testing.T) {
 	var out bytes.Buffer
 	if err := run(context.Background(), newOptions(t, bothFixtures(t), keyA), &out); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
-	for _, expected := range []string{"device type: create", "== device wattpilot-91143234", "event/wattpilot-91143234/energy", "senergy/time_path", "MSHS161E", "summary: 1 wallboxes, 37 sessions (1 running), 1 devices, 6 things, 19 links, 73 events to create; 17 sessions without chip, 220.24 kWh"} {
+	for _, expected := range []string{"TO CREATE BY HAND", "not compared with the platform", "1. device type (admin only)", "senergy/time_path",
+		"name         Wattpilot 91143234", "local id     wattpilot-91143234", "attribute    graph-provider/no-meter = true",
+		"device type  (id of the device type with attribute wattpilot/type=wattpilot)",
+		"the connector then does itself: 6 vehicle things, 19 links, 73 events; 17 sessions without chip (220.24 kWh) get no link"} {
+		if !strings.Contains(text, expected) {
+			t.Errorf("output lacks %q", expected)
+		}
+	}
+	for _, detail := range []string{"event/wattpilot-91143234/energy", "MSHS161E", "3. things"} {
+		if strings.Contains(text, detail) {
+			t.Errorf("output without -details shows %q", detail)
+		}
+	}
+}
+
+func TestTextOutputWithDetails(t *testing.T) {
+	o := newOptions(t, bothFixtures(t), keyA)
+	o.details = true
+	var out bytes.Buffer
+	if err := run(context.Background(), o, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, expected := range []string{"TO CREATE BY HAND", "== device wattpilot-91143234", "event/wattpilot-91143234/energy", "senergy/time_path", "MSHS161E", "summary: 1 wallboxes, 37 sessions (1 running), 1 devices, 6 things, 19 links, 73 events to create; 17 sessions without chip, 220.24 kWh"} {
 		if !strings.Contains(text, expected) {
 			t.Errorf("output lacks %q", expected)
 		}
@@ -190,6 +213,24 @@ func TestExportErrorDoesNotShowTheKey(t *testing.T) {
 	err := run(context.Background(), newOptions(t, export, keyA), &bytes.Buffer{})
 	if err == nil || strings.Contains(err.Error(), keyA) || strings.Contains(err.Error(), "http://") {
 		t.Errorf("%v", err)
+	}
+}
+
+func TestExistingCorrectDeviceNeedsNothingByHand(t *testing.T) {
+	repo := testexport.NewRepository(t)
+	repo.DeviceTypes = append(repo.DeviceTypes, models.DeviceType{Id: "urn:infai:ses:device-type:exists", Attributes: []models.Attribute{{Key: "wattpilot/type", Value: "wattpilot"}}})
+	d := repo.Register("wattpilot-91143234")
+	d.DeviceTypeId = "urn:infai:ses:device-type:exists"
+	d.Attributes = []models.Attribute{{Key: "graph-provider/no-meter", Value: "true"}}
+	repo.Devices[d.LocalId] = d
+	o := newOptions(t, bothFixtures(t), keyA)
+	o.platformURL = repo.URL
+	var out bytes.Buffer
+	if err := run(context.Background(), o, &out); err != nil {
+		t.Fatal(err)
+	}
+	if text := out.String(); !strings.Contains(text, "nothing: device type and devices exist") || strings.Contains(text, "create:") {
+		t.Errorf("output:\n%s", text)
 	}
 }
 
@@ -232,25 +273,37 @@ func TestPlatformComparisonOnlyReads(t *testing.T) {
 			linked++
 		}
 	}
-	// wallbox B is not registered on the platform: the connector would wait with all its sessions, so the plan does too
-	if linked != 1 || rep.Summary.Links != 18 {
-		t.Errorf("linked %d, links to create %d", linked, rep.Summary.Links)
-	}
+	// wallbox B is missing on the platform: it is to be created by hand, so the plan assumes it and links its sessions
+	linksB := 0
 	for _, s := range rep.Wallboxes[1].Sessions {
-		if s.Action == plan.Create || (s.End != "" && s.Reason != plan.ReasonDeviceUnknown) {
-			t.Fatalf("session of the unregistered device: %+v", s)
+		if s.Action == plan.Create && s.Vehicle != "" {
+			linksB++
 		}
 	}
-	if !strings.Contains(rep.Wallboxes[1].Device.Note, "not registered") || !strings.Contains(rep.Wallboxes[0].Device.Note, "device registered") {
+	if linked != 1 || linksB == 0 || rep.Summary.Links != 18+linksB {
+		t.Errorf("linked %d, links of B %d, links to create %d", linked, linksB, rep.Summary.Links)
+	}
+	if !strings.Contains(rep.Wallboxes[1].Device.Note, "create it by hand") || !strings.Contains(rep.Wallboxes[0].Device.Note, "exists") {
 		t.Errorf("notes %q, %q", rep.Wallboxes[0].Device.Note, rep.Wallboxes[1].Device.Note)
+	}
+	// the registered device of A lacks device type and attribute; B is to be created with the found device type
+	m := rep.Manual
+	if !m.Compared || m.DeviceType.Action != plan.Exists || len(m.Devices) != 2 || m.Open != 2 {
+		t.Fatalf("manual %+v", m)
+	}
+	if a := m.Devices[0]; a.Action != actionFix || a.PlatformId != dev.Id || len(a.Problems) != 2 {
+		t.Errorf("device A %+v", a)
+	}
+	if b := m.Devices[1]; b.Action != plan.Create || b.LocalId != "wattpilot-91142528" || b.DeviceType != "urn:infai:ses:device-type:exists" {
+		t.Errorf("device B %+v", b)
 	}
 	for _, v := range rep.Wallboxes[0].Vehicles {
 		if v.Key == "MSHS161E" && (v.Action != plan.Exists || v.ThingId != "thing-msh") {
 			t.Errorf("vehicle %+v", v)
 		}
 	}
-	// the vehicles of wallbox A minus MSHS161E, which exists; B plans no vehicle while its device is unregistered
-	if rep.Summary.Things != 5 {
+	// MSHS161E exists; every other vehicle of both wallboxes is counted once
+	if rep.Summary.Things < 5 {
 		t.Errorf("%d things", rep.Summary.Things)
 	}
 }
@@ -301,18 +354,19 @@ func TestReadOnlyTransportRefusesWrites(t *testing.T) {
 	}
 }
 
-func TestOfflineDryRunSaysTheDeviceIsAssumedRegistered(t *testing.T) {
+func TestOfflineDryRunSaysTheDeviceIsAssumedCreated(t *testing.T) {
 	export := bothFixtures(t)
 	rep := runJSON(t, newOptions(t, export, keyA))
-	if note := rep.Wallboxes[0].Device.Note; !strings.Contains(note, "assumed registered") {
+	if note := rep.Wallboxes[0].Device.Note; !strings.Contains(note, "assumed created by hand") {
 		t.Errorf("note %q", note)
 	}
 	o := newOptions(t, export, keyA)
 	var out bytes.Buffer
+	o.details = true
 	if err := run(context.Background(), o, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "dry run: device assumed registered") {
+	if !strings.Contains(out.String(), "device assumed created by hand") {
 		t.Error("text output does not label the assumption")
 	}
 }

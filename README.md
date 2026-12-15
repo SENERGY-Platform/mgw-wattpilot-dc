@@ -58,15 +58,15 @@ With `IMPORT_FROM` set, the connector reads the portal history once per wallbox 
 
 ## CLI
 
-`cmd/wattpilot-cli` prints what the connector would do, without sending anything to the MGW. It uses the same planning code as the connector.
+`cmd/wattpilot-cli` prints what has to be created by hand before the connector can work, and with `-details` what the connector would do, without sending anything to the MGW. It uses the same planning code as the connector. On a platform where the gateway user may not create devices, the devices of the wallboxes are created by hand in the web UI with exactly the fields the CLI lists.
 
     go run ./cmd/wattpilot-cli -from all
     EXPORT_KEYS=... go run ./cmd/wattpilot-cli -from 2026-01-01 -to 2026-06-30 -json
 
 - Keys come from the environment variable named by `-keys-env` (default `EXPORT_KEYS`) or from a file with `-keys-file`. Never as an argument.
 - `-from` (`all`, a date or RFC 3339, default `all`) and `-to` set the range.
-- Output: device with attributes, device type JSON, vehicle things, links after clipping, all events in order with topic, payload and time, and a summary line with devices, things, links, events, sessions and chipless sessions with their kWh. Text by default, `-json` for JSON.
-- Platform state: by default nothing exists on the platform, so everything is planned as create. With `-platform-url` and the bearer token in `PLATFORM_TOKEN` (`-token-env` changes the name) it compares read-only by GET requests and marks each entry as exists, create or skip. Other HTTP methods are refused in code and by a test. If the device is not registered on the platform, its sessions are shown as skipped, as the connector would wait. Without `-platform-url` the dry run assumes the device is registered and says so in the output (`dry run: device assumed registered`). The counter event carries the time of `-to`, default now. `-state-file` marks readings of chipless sessions as sent.
+- Output: first `TO CREATE BY HAND`: the device type (created by an admin, with its JSON if missing) and per wallbox the device with name, device type, local id `wattpilot-<serial>` and attribute `graph-provider/no-meter=true`. An existing device lacking the device type or the attribute is listed as `fix`. Below it one line with what the connector then does itself. With `-details` follow per wallbox the device with attributes, device type JSON, vehicle things, links after clipping, all events in order with topic, payload and time, and a summary line with devices, things, links, events, sessions and chipless sessions with their kWh. Text by default, `-json` for JSON.
+- Platform state: by default nothing exists on the platform, so everything is planned as create. With `-platform-url` and the bearer token in `PLATFORM_TOKEN` (`-token-env` changes the name) it compares read-only by GET requests and marks each entry as exists, create, fix or skip. Other HTTP methods are refused in code and by a test. The comparison uses the given token, not the gateway user's, so it does not prove that the gateway user sees the devices. A device missing on the platform is listed to create by hand, and the plan for its sessions assumes it exists. Without `-platform-url` everything is listed to create. The counter event carries the time of `-to`, default now. `-state-file` marks readings of chipless sessions as sent.
 
 ## Known limitations
 

@@ -14,9 +14,10 @@
  * limitations under the License.
  */
 
-// wattpilot-cli shows what mgw-wattpilot-dc would send to the platform for the charging sessions of one or
-// more wallboxes, without sending anything: the device, the device type, the vehicle things, the links with
-// their periods and every event with topic, time and value.
+// wattpilot-cli shows what has to be created by hand on the platform before mgw-wattpilot-dc can work for
+// a gateway user that may not create devices: the device type and one device per wallbox, each with the
+// fields to enter in the web UI. With -details it also shows what the connector would do itself: the vehicle
+// things, the links with their periods and every event with topic, time and value.
 //
 // It runs the planning code of the connector (package plan). The export keys come from an environment
 // variable or a file, never from an argument, which every user of the machine can read in the process list.
@@ -49,7 +50,8 @@ import (
 
 const usage = `usage: wattpilot-cli [flags]
 
-Shows what mgw-wattpilot-dc would send for the sessions of the wallboxes. Writes nothing.
+Shows what to create by hand on the platform for mgw-wattpilot-dc, and with -details what the connector
+would send for the sessions of the wallboxes. Writes nothing.
 
 Export keys: environment variable EXPORT_KEYS (comma separated, name with -keys-env) or a file
 with -keys-file (separated by commas or line breaks). Never as an argument.
@@ -63,6 +65,7 @@ type options struct {
 	from        string
 	to          string
 	asJSON      bool
+	details     bool
 	platformURL string
 	tokenEnv    string
 	stateFile   string
@@ -83,6 +86,7 @@ func main() {
 	flag.StringVar(&o.from, "from", "all", "first day: \"all\", 2006-01-02 or RFC 3339")
 	flag.StringVar(&o.to, "to", "", "end of the range, default now")
 	flag.BoolVar(&o.asJSON, "json", false, "print JSON instead of tables")
+	flag.BoolVar(&o.details, "details", false, "also print vehicles, sessions and events per wallbox")
 	flag.StringVar(&o.platformURL, "platform-url", "", "platform API to compare with by GET requests, e.g. https://api.senergy.infai.org; default: nothing exists yet")
 	flag.StringVar(&o.tokenEnv, "token-env", "PLATFORM_TOKEN", "environment variable holding the bearer token for -platform-url")
 	flag.StringVar(&o.stateFile, "state-file", "", "state file of the connector, read only, to mark readings as sent")
@@ -154,10 +158,43 @@ func parseTime(s string) (time.Time, error) {
 
 // report is the whole output.
 type report struct {
+	Manual     manualSteps     `json:"manual"`
 	DeviceType deviceTypeItem  `json:"device_type"`
 	Wallboxes  []wallboxReport `json:"wallboxes"`
 	Summary    summary         `json:"summary"`
 }
+
+// manualSteps is what has to exist on the platform before the connector can send for the wallboxes.
+type manualSteps struct {
+	// Compared is false without -platform-url: then everything is listed as to create.
+	Compared   bool           `json:"compared_with_platform"`
+	DeviceType manualType     `json:"device_type"`
+	Devices    []manualDevice `json:"devices"`
+	// Open counts the steps still to do; 0 means the connector needs nothing more by hand.
+	Open int `json:"open"`
+}
+
+type manualType struct {
+	Action     plan.Action        `json:"action"`
+	Id         string             `json:"id,omitempty"`
+	Definition *models.DeviceType `json:"definition,omitempty"`
+}
+
+// manualDevice is the device of one wallbox. Action fix means it exists but differs in Problems.
+type manualDevice struct {
+	Action     plan.Action        `json:"action"`
+	PlatformId string             `json:"platform_id,omitempty"`
+	Name       string             `json:"name"`
+	LocalId    string             `json:"local_id"`
+	DeviceType string             `json:"device_type"`
+	Attributes []models.Attribute `json:"attributes"`
+	Problems   []string           `json:"problems,omitempty"`
+}
+
+// actionFix marks a device that exists but has to be corrected by hand.
+const actionFix plan.Action = "fix"
+
+const deviceTypePlaceholder = "(id of the device type with attribute " + devicetype.AttrType + "=" + devicetype.AttrTypeValue + ")"
 
 type deviceTypeItem struct {
 	Action     plan.Action        `json:"action"`
@@ -295,17 +332,27 @@ func run(ctx context.Context, o options, out io.Writer) error {
 			continue
 		}
 		dev := device.Device{Id: o.idPrefix + serial, Name: "Wattpilot " + serial, Online: true}
-		// without -platform-url nothing is read from the platform; the dry run then assumes the device is registered,
-		// otherwise it would plan nothing but the counter
+		// a missing device is to be created by hand; the plan assumes it exists, so that it shows the vehicles and
+		// links of the wallbox, and otherwise it would plan nothing but the counter
 		snap := plan.Snapshot{DeviceKnown: true, VehiclesLoaded: true}
 		deviceAction := plan.Create
-		deviceNote := "dry run: device assumed registered on the platform"
+		deviceNote := "not compared with the platform: device assumed created by hand"
+		md := manualDevice{Action: plan.Create, Name: dev.Name, LocalId: dev.Id, DeviceType: deviceTypePlaceholder,
+			Attributes: []models.Attribute{{Key: devicetype.AttrNoMeter, Value: "true"}}}
+		if rep.DeviceType.Id != "" {
+			md.DeviceType = rep.DeviceType.Id
+		}
 		if things != nil {
 			platformDevice, err := things.DeviceByLocalId(ctx, dev.Id)
 			switch {
 			case err == nil:
 				deviceAction = plan.Exists
-				deviceNote = "device registered on the platform"
+				deviceNote = "device exists on the platform"
+				md.Action, md.PlatformId = plan.Exists, platformDevice.Id
+				md.Problems = deviceProblems(platformDevice, rep.DeviceType.Id)
+				if len(md.Problems) > 0 {
+					md.Action = actionFix
+				}
 				for _, t := range allThings {
 					for _, l := range t.DeviceLinks {
 						if l.DeviceId == platformDevice.Id {
@@ -314,9 +361,7 @@ func run(ctx context.Context, o options, out io.Writer) error {
 					}
 				}
 			case errors.Is(err, platform.ErrNotFound):
-				// the connector would wait with all sessions, so the plan shows them as skipped
-				snap.DeviceKnown = false
-				deviceNote = "device not registered on the platform yet: sessions wait for the device-manager"
+				deviceNote = "device missing on the platform: create it by hand, the plan assumes it exists"
 			default:
 				return fmt.Errorf("platform: %w", err)
 			}
@@ -329,15 +374,50 @@ func run(ctx context.Context, o options, out io.Writer) error {
 			}
 		}
 		rep.Wallboxes = append(rep.Wallboxes, wallboxOf(p, deviceAction, deviceNote))
+		rep.Manual.Devices = append(rep.Manual.Devices, md)
 	}
 	rep.Summary = summarize(rep)
+	rep.Manual.Compared = things != nil
+	rep.Manual.DeviceType = manualType(rep.DeviceType)
+	rep.Manual.Open = openSteps(rep.Manual)
 
 	if o.asJSON {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(rep)
 	}
-	return printText(out, rep)
+	return printText(out, rep, o.details)
+}
+
+// deviceProblems lists what an existing device lacks for the connector and the graph-provider.
+func deviceProblems(d models.Device, deviceTypeId string) []string {
+	var problems []string
+	if deviceTypeId != "" && d.DeviceTypeId != deviceTypeId {
+		problems = append(problems, fmt.Sprintf("device type is %q, should be %q", d.DeviceTypeId, deviceTypeId))
+	}
+	noMeter := false
+	for _, a := range d.Attributes {
+		if a.Key == devicetype.AttrNoMeter && strings.TrimSpace(a.Value) == "true" {
+			noMeter = true
+		}
+	}
+	if !noMeter {
+		problems = append(problems, "attribute "+devicetype.AttrNoMeter+"=true is missing")
+	}
+	return problems
+}
+
+func openSteps(m manualSteps) int {
+	open := 0
+	if m.DeviceType.Action != plan.Exists {
+		open++
+	}
+	for _, d := range m.Devices {
+		if d.Action != plan.Exists {
+			open++
+		}
+	}
+	return open
 }
 
 func mapValues(m map[string]models.Thing) []models.Thing {
@@ -404,15 +484,17 @@ func summarize(rep report) summary {
 	return sum
 }
 
-func printText(out io.Writer, rep report) error {
-	fmt.Fprintf(out, "device type: %s %s\n", rep.DeviceType.Action, rep.DeviceType.Id)
-	if rep.DeviceType.Definition != nil {
-		raw, err := json.MarshalIndent(rep.DeviceType.Definition, "  ", "  ")
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "  %s\n", raw)
+func printText(out io.Writer, rep report, details bool) error {
+	if err := printManual(out, rep.Manual); err != nil {
+		return err
 	}
+	if !details {
+		s := rep.Summary
+		fmt.Fprintf(out, "\nthe connector then does itself: %d vehicle things, %d links, %d events; %d sessions without chip (%.2f kWh) get no link. -details lists them.\n",
+			s.Things, s.Links, s.Events, s.NoChip, s.NoChipKWh)
+		return nil
+	}
+	fmt.Fprintln(out, "\n\nDETAILS")
 	for _, w := range rep.Wallboxes {
 		fmt.Fprintf(out, "\n== device %s (%s): %s, state %s, attributes %s\n   %s\n", w.Device.Id, w.Device.Name, w.Device.Action, w.Device.State, payload(w.Device.Attributes), w.Device.Note)
 		tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
@@ -435,6 +517,54 @@ func printText(out io.Writer, rep report) error {
 	s := rep.Summary
 	fmt.Fprintf(out, "\nsummary: %d wallboxes, %d sessions (%d running), %d devices, %d things, %d links, %d events to create; %d sessions without chip, %.2f kWh\n",
 		s.Wallboxes, s.Sessions, s.Running, s.Devices, s.Things, s.Links, s.Events, s.NoChip, s.NoChipKWh)
+	return nil
+}
+
+func printManual(out io.Writer, m manualSteps) error {
+	fmt.Fprintln(out, "TO CREATE BY HAND")
+	if !m.Compared {
+		fmt.Fprintln(out, "not compared with the platform (no -platform-url): everything is listed as to create")
+	}
+	if m.Open == 0 {
+		fmt.Fprintln(out, "nothing: device type and devices exist")
+	}
+	fmt.Fprintln(out, "\n1. device type (admin only)")
+	switch m.DeviceType.Action {
+	case plan.Exists:
+		fmt.Fprintf(out, "   exists: %s\n", m.DeviceType.Id)
+	default:
+		fmt.Fprintf(out, "   create as admin, unless it exists: search by attribute %s=%s\n", devicetype.AttrType, devicetype.AttrTypeValue)
+		raw, err := json.MarshalIndent(m.DeviceType.Definition, "   ", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "   %s\n", raw)
+	}
+
+	fmt.Fprintln(out, "\n2. devices, one per wallbox")
+	for _, d := range m.Devices {
+		switch d.Action {
+		case plan.Exists:
+			fmt.Fprintf(out, "   exists: %s (local id %s, %s)\n", d.Name, d.LocalId, d.PlatformId)
+			continue
+		case actionFix:
+			fmt.Fprintf(out, "   fix: %s (local id %s, %s)\n", d.Name, d.LocalId, d.PlatformId)
+			for _, p := range d.Problems {
+				fmt.Fprintf(out, "        - %s\n", p)
+			}
+			continue
+		}
+		fmt.Fprintf(out, "   create:\n")
+		fmt.Fprintf(out, "        name         %s\n", d.Name)
+		fmt.Fprintf(out, "        device type  %s\n", d.DeviceType)
+		fmt.Fprintf(out, "        local id     %s   (exactly this, the connector finds the device by it)\n", d.LocalId)
+		for _, a := range d.Attributes {
+			fmt.Fprintf(out, "        attribute    %s = %s\n", a.Key, a.Value)
+		}
+	}
+
+	fmt.Fprintln(out, "\nthe connector runs as the gateway user: it must see the devices. This run compared with the token")
+	fmt.Fprintln(out, "given to it, not with the gateway user.")
 	return nil
 }
 
