@@ -17,6 +17,7 @@
 package connector_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -227,5 +228,55 @@ func TestMalformedEntryDoesNotStopThePoll(t *testing.T) {
 	logs := e.logs.String()
 	if !strings.Contains(logs, "export entry ignored") || !strings.Contains(logs, "91143234_1") || !strings.Contains(logs, "91143234_2") {
 		t.Errorf("entries not logged: %s", logs)
+	}
+}
+
+// infoLines returns the log lines at level INFO or above with the given message.
+func infoLines(e *env, msg string) []map[string]any {
+	var result []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(e.logs.String()), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			continue
+		}
+		if entry["msg"] == msg && entry["level"] != "DEBUG" {
+			result = append(result, entry)
+		}
+	}
+	return result
+}
+
+func TestUnregisteredDeviceIsReportedOnceAtInfo(t *testing.T) {
+	e := newEnv(t, onlyA(t), nil)
+	e.mustPoll()
+	e.clock = e.clock.Add(15 * time.Minute)
+	e.mustPoll()
+	if n := len(infoLines(e, "device not yet registered on the platform, sessions follow with a later poll")); n != 1 {
+		t.Errorf("%d info reports while waiting, want 1", n)
+	}
+	e.repo.Register(devA)
+	e.clock = e.clock.Add(15 * time.Minute)
+	e.mustPoll()
+	if n := len(infoLines(e, "device registered on the platform")); n != 1 {
+		t.Errorf("%d reports of the registration, want 1", n)
+	}
+}
+
+func TestEachPollIsSummarised(t *testing.T) {
+	e := newEnv(t, onlyA(t), nil)
+	e.repo.Register(devA)
+	e.mustPoll()
+	e.clock = e.clock.Add(15 * time.Minute)
+	e.mustPoll()
+	lines := infoLines(e, "poll done")
+	if len(lines) != 2 {
+		t.Fatalf("%d summaries, want 2", len(lines))
+	}
+	first, second := lines[0], lines[1]
+	if first["wallbox"] != "91143234" || first["links_created"] != 19.0 || first["things_created"] == 0.0 || first["readings_sent"] == 0.0 {
+		t.Errorf("first summary %v", first)
+	}
+	if second["links_created"] != 0.0 || second["things_created"] != 0.0 || second["readings_sent"] != 0.0 || second["counter_sent"] != true {
+		t.Errorf("second summary %v", second)
 	}
 }

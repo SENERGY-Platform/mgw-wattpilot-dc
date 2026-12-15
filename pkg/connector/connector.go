@@ -97,6 +97,8 @@ type wallbox struct {
 	counter *float64
 	// platformDeviceId is the id of the device on the platform, known once the device-manager registered it
 	platformDeviceId string
+	// waitingReported is set once the missing registration of the device was logged at info level
+	waitingReported bool
 
 	// failures count the polls in a row that failed; next is when the wallbox is polled again
 	failures int
@@ -307,7 +309,11 @@ func (c *Connector) pollBox(ctx context.Context, box *wallbox) error {
 		value := p.Counter.Data.Energy.Value
 		box.counter = &value
 	}
-	err = c.execute(ctx, box, p)
+	sum, err := c.execute(ctx, box, p)
+	if err == nil {
+		c.logger.Info("poll done", "wallbox", box.label(), "sessions", len(p.Sessions), "counter_sent", sum.counterSent,
+			"readings_sent", sum.readingsSent, "things_created", sum.thingsCreated, "links_created", sum.linksCreated, "skipped", sum.skipped)
+	}
 	if err == nil && importing {
 		// the device-manager registers the device a while after it was announced; until then every session
 		// waits, and the import is not complete
@@ -351,11 +357,20 @@ func (c *Connector) plan(ctx context.Context, box *wallbox, sessions []wattpilot
 		d, err := c.things.DeviceByLocalId(ctx, box.device.Id)
 		switch {
 		case errors.Is(err, platform.ErrNotFound):
-			c.logger.Debug("device not yet registered on the platform, sessions follow with a later poll", "device_id", box.device.Id)
+			level := slog.LevelDebug
+			if !box.waitingReported {
+				level = slog.LevelInfo
+				box.waitingReported = true
+			}
+			c.logger.Log(ctx, level, "device not yet registered on the platform, sessions follow with a later poll", "device_id", box.device.Id)
 		case err != nil:
 			return plan.Plan{}, fmt.Errorf("read device from platform: %w", err)
 		default:
 			box.platformDeviceId = d.Id
+			if box.waitingReported {
+				box.waitingReported = false
+				c.logger.Info("device registered on the platform", "device_id", box.device.Id)
+			}
 		}
 	}
 	if box.platformDeviceId == "" {
@@ -403,12 +418,23 @@ func withCreated(listed []models.Thing, created map[string]models.Thing) []model
 	return result
 }
 
+// pollSummary counts what one poll of a wallbox sent.
+type pollSummary struct {
+	counterSent   bool
+	readingsSent  int
+	thingsCreated int
+	linksCreated  int
+	skipped       int
+}
+
 // execute sends the plan. A failing session does not keep the following ones from being sent.
-func (c *Connector) execute(ctx context.Context, box *wallbox, p plan.Plan) error {
+func (c *Connector) execute(ctx context.Context, box *wallbox, p plan.Plan) (sum pollSummary, err error) {
 	var errs []error
 	if p.Counter != nil {
 		if err := c.send(*p.Counter); err != nil {
 			errs = append(errs, err)
+		} else {
+			sum.counterSent = true
 		}
 	}
 	vehicleIds := map[string]string{}
@@ -423,12 +449,15 @@ func (c *Connector) execute(ctx context.Context, box *wallbox, p plan.Plan) erro
 	}
 	for _, sp := range p.Sessions {
 		if sp.Action != plan.Create {
+			if sp.Action == plan.Skip {
+				sum.skipped++
+			}
 			c.reportSkipped(box, sp)
 			continue
 		}
 		keys := []string{plan.EventKey(sp.DoneKey, 0), plan.EventKey(sp.DoneKey, 1)}
 		if sp.Vehicle == "" {
-			if err := c.sendAll(sp.Events); err != nil {
+			if err := c.sendAll(sp.Events, &sum); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -451,13 +480,14 @@ func (c *Connector) execute(ctx context.Context, box *wallbox, p plan.Plan) erro
 				continue
 			}
 			c.vehicles[sp.Vehicle] = thing
+			sum.thingsCreated++
 			thingId = thing.Id
 			vehicleIds[sp.Vehicle] = thingId
 			c.logger.Info("created vehicle thing", "thing_id", thingId)
 		}
 		// the readings first: the platform attributes the energy between them to the vehicle as soon as the link exists.
 		// Each sent reading is recorded before the link is tried, so a link that fails is retried without the readings.
-		if err := c.sendAll(sp.Events); err != nil {
+		if err := c.sendAll(sp.Events, &sum); err != nil {
 			errs = append(errs, err)
 			c.saveState(&errs)
 			continue
@@ -468,6 +498,7 @@ func (c *Connector) execute(ctx context.Context, box *wallbox, p plan.Plan) erro
 		switch {
 		case err == nil:
 			c.state.Forget(keys)
+			sum.linksCreated++
 			c.logger.Info("linked vehicle to wallbox", "device_id", box.device.Id, "thing_id", thingId, "session", sp.Session.Identifier)
 		case errors.Is(err, platform.ErrOverlap):
 			c.state.Settle(sp.DoneKey, keys)
@@ -484,7 +515,7 @@ func (c *Connector) execute(ctx context.Context, box *wallbox, p plan.Plan) erro
 		}
 		c.saveState(&errs)
 	}
-	return errors.Join(errs...)
+	return sum, errors.Join(errs...)
 }
 
 func (c *Connector) saveState(errs *[]error) {
@@ -510,11 +541,12 @@ func (c *Connector) reportSkipped(box *wallbox, sp plan.SessionPlan) {
 }
 
 // sendAll sends the readings of a session and records each one as sent.
-func (c *Connector) sendAll(events []plan.Event) error {
+func (c *Connector) sendAll(events []plan.Event, sum *pollSummary) error {
 	for _, e := range events {
 		if err := c.send(e); err != nil {
 			return err
 		}
+		sum.readingsSent++
 		if e.Key != "" {
 			c.state.MarkSent(e.Key)
 		}
