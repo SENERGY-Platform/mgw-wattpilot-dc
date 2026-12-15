@@ -84,35 +84,47 @@ func TestEventPayloadMatchesDeviceTypeAndTimePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(raw) != `{"energy":{"value":417.78,"time":1793597085000}}` {
+	// the payload is the content of the root variable, not an object holding it
+	if string(raw) != `{"value":417.78,"time":1793597085000}` {
 		t.Errorf("payload %s", raw)
 	}
-	// the time must be a number: kafka-2-timescale quotes strings before it casts them
-	var payload map[string]map[string]any
+	var payload map[string]any
 	if err = json.Unmarshal(raw, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := payload["energy"]["time"].(float64); !ok {
-		t.Errorf("time is not a number: %v", payload["energy"]["time"])
+	// the platform puts the payload under the name of the root variable; consumers such as last-value-worker and
+	// kafka-2-timescale then walk senergy/time_path through that message
+	content := devicetype.Generate(protocol).Services[0].Outputs[0].ContentVariable
+	message := map[string]any{content.Name: payload}
+	var value any = message
+	for _, part := range strings.Split(devicetype.TimePath, ".") {
+		m, ok := value.(map[string]any)
+		if !ok {
+			t.Fatalf("time path %s ends before %q in %v", devicetype.TimePath, part, message)
+		}
+		value = m[part]
+	}
+	// the time must be a number: kafka-2-timescale quotes strings before it casts them
+	if _, ok := value.(float64); !ok {
+		t.Errorf("time path %s finds %v in %v", devicetype.TimePath, value, message)
 	}
 	// the time path names the time variable of the device type
 	path := strings.Split(devicetype.TimePath, ".")
-	content := devicetype.Generate(protocol).Services[0].Outputs[0].ContentVariable
-	if content.Name != path[0] {
-		t.Fatalf("time path %v does not start at %q", path, content.Name)
-	}
 	var found *models.ContentVariable
 	for i := range content.SubContentVariables {
 		if content.SubContentVariables[i].Name == path[1] {
 			found = &content.SubContentVariables[i]
 		}
 	}
-	if found == nil || found.CharacteristicId != devicetype.CharacteristicUnixMs {
+	if content.Name != path[0] || found == nil || found.CharacteristicId != devicetype.CharacteristicUnixMs {
 		t.Errorf("time variable %+v", found)
 	}
-	// every key of the payload is a variable of the device type
+	// the payload holds exactly the variables of the device type
+	if len(payload) != len(content.SubContentVariables) {
+		t.Errorf("payload %v, variables %d", payload, len(content.SubContentVariables))
+	}
 	for _, sub := range content.SubContentVariables {
-		if _, ok := payload["energy"][sub.Name]; !ok {
+		if _, ok := payload[sub.Name]; !ok {
 			t.Errorf("payload lacks %q", sub.Name)
 		}
 	}

@@ -306,7 +306,7 @@ func (c *Connector) pollBox(ctx context.Context, box *wallbox) error {
 		return err
 	}
 	if p.Counter != nil {
-		value := p.Counter.Data.Energy.Value
+		value := p.Counter.Data.Value
 		box.counter = &value
 	}
 	sum, err := c.execute(ctx, box, p)

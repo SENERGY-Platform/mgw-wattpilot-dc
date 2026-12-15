@@ -277,20 +277,16 @@ func TestFirstPollOneWallbox(t *testing.T) {
 	if len(events) != 1+2*(19+17) {
 		t.Errorf("%d events", len(events))
 	}
-	if events[0].Service != "energy" || events[0].Payload != fmt.Sprintf(`{"energy":{"value":951.92,"time":%d}}`, testNow.UnixMilli()) {
+	if events[0].Service != "energy" || events[0].Payload != fmt.Sprintf(`{"value":951.92,"time":%d}`, testNow.UnixMilli()) {
 		t.Errorf("counter event %+v", events[0])
 	}
-	if events[1].Payload != `{"energy":{"value":427.72,"time":1793614025000}}` && events[1].Payload != `{"energy":{"value":417.78,"time":1793597085000}}` {
+	if events[1].Payload != `{"value":427.72,"time":1793614025000}` && events[1].Payload != `{"value":417.78,"time":1793597085000}` {
 		t.Errorf("first session reading %+v", events[1])
 	}
 	for _, ev := range events {
-		var p struct {
-			Energy struct {
-				Value float64 `json:"value"`
-				Time  int64   `json:"time"`
-			} `json:"energy"`
-		}
-		if err := json.Unmarshal([]byte(ev.Payload), &p); err != nil || p.Energy.Time == 0 || strings.Contains(ev.Payload, "\"time\":\"") {
+		// the payload is the content of the root variable "energy", not wrapped in it
+		var p map[string]any
+		if err := json.Unmarshal([]byte(ev.Payload), &p); err != nil || p["time"] == nil || p["value"] == nil || p["energy"] != nil || strings.Contains(ev.Payload, "\"time\":\"") {
 			t.Errorf("payload %s", ev.Payload)
 		}
 	}

@@ -262,7 +262,7 @@ type summary struct {
 func ts(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
 
 func eventItemOf(e plan.Event) eventItem {
-	return eventItem{Topic: e.Topic(), Time: ts(e.Time()), UnixMs: e.Data.Energy.Time, KWh: e.Data.Energy.Value, Payload: e.Data}
+	return eventItem{Topic: e.Topic(), Time: ts(e.Time()), UnixMs: e.Data.Time, KWh: e.Data.Value, Payload: e.Data}
 }
 
 func run(ctx context.Context, o options, out io.Writer) error {

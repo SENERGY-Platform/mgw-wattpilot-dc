@@ -105,12 +105,11 @@ func Generate(protocol Protocol) models.DeviceType {
 	}
 }
 
-// Event is the payload of the energy service.
+// Event is the payload of the energy service: the content of its root content variable "energy", not an object
+// that holds it. The platform unmarshals the payload into the root variable, so the values end up at energy.value
+// and energy.time, where TimePath points. A payload wrapped in {"energy": ...} lands at energy.energy.time, and a
+// consumer that reads senergy/time_path finds no time.
 type Event struct {
-	Energy Reading `json:"energy"`
-}
-
-type Reading struct {
 	// Value is the counter in kWh
 	Value float64 `json:"value"`
 	// Time is the time of the reading in Unix milliseconds
@@ -118,5 +117,5 @@ type Reading struct {
 }
 
 func NewEvent(kwh float64, unixMs int64) Event {
-	return Event{Energy: Reading{Value: kwh, Time: unixMs}}
+	return Event{Value: kwh, Time: unixMs}
 }

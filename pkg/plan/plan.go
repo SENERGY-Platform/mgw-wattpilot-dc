@@ -121,7 +121,7 @@ type Event struct {
 
 func (e Event) Topic() string { return "event/" + e.DeviceId + "/" + e.Service }
 
-func (e Event) Time() time.Time { return time.UnixMilli(e.Data.Energy.Time).UTC() }
+func (e Event) Time() time.Time { return time.UnixMilli(e.Data.Time).UTC() }
 
 // Vehicle is a consumer thing for a vehicle.
 type Vehicle struct {

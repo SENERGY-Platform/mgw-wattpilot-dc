@@ -189,7 +189,7 @@ func TestBuildFixtureA(t *testing.T) {
 		t.Errorf("%d vehicles", sum.ThingsCreate)
 	}
 	// the counter is the reading the running session reports
-	if p.Counter == nil || p.Counter.Data.Energy.Value != 951.92 || p.Counter.Data.Energy.Time != now.UnixMilli() {
+	if p.Counter == nil || p.Counter.Data.Value != 951.92 || p.Counter.Data.Time != now.UnixMilli() {
 		t.Errorf("counter %+v", p.Counter)
 	}
 	for _, v := range p.Vehicles {
@@ -200,10 +200,10 @@ func TestBuildFixtureA(t *testing.T) {
 	// events are in session order, start before end
 	var last int64
 	for _, e := range p.Events()[1:] {
-		if e.Data.Energy.Time < last {
-			t.Fatalf("events out of order at %d", e.Data.Energy.Time)
+		if e.Data.Time < last {
+			t.Fatalf("events out of order at %d", e.Data.Time)
 		}
-		last = e.Data.Energy.Time
+		last = e.Data.Time
 	}
 }
 
@@ -213,8 +213,8 @@ func TestBuildSessionWithoutChipHasNoLink(t *testing.T) {
 	if sp.Vehicle != "" || !sp.From.IsZero() || sp.Action != plan.Create || len(sp.Events) != 2 || sp.DoneKey == "" || len(p.Vehicles) != 0 {
 		t.Errorf("unexpected %+v", sp)
 	}
-	if sp.Events[0].Data.Energy.Value != 417.78 || sp.Events[0].Data.Energy.Time != 1793597085000 ||
-		sp.Events[1].Data.Energy.Value != 427.72 || sp.Events[1].Data.Energy.Time != 1793614025000 {
+	if sp.Events[0].Data.Value != 417.78 || sp.Events[0].Data.Time != 1793597085000 ||
+		sp.Events[1].Data.Value != 427.72 || sp.Events[1].Data.Time != 1793614025000 {
 		t.Errorf("events %+v", sp.Events)
 	}
 	if sp.Events[0].Topic() != "event/wattpilot-91143234/energy" {
@@ -325,7 +325,7 @@ func TestBuildLookupBeforeVehiclesAreLoaded(t *testing.T) {
 func TestBuildLastCounterWithoutSessions(t *testing.T) {
 	v := 123.4
 	p := plan.Build(plan.Input{Device: dev(), Now: now, LastCounter: &v, Snapshot: plan.Snapshot{DeviceKnown: true}})
-	if p.Counter == nil || p.Counter.Data.Energy.Value != 123.4 {
+	if p.Counter == nil || p.Counter.Data.Value != 123.4 {
 		t.Errorf("counter %+v", p.Counter)
 	}
 	if plan.Build(plan.Input{Device: dev(), Now: now}).Counter != nil {
